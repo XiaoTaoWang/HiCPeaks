@@ -116,7 +116,7 @@ def run():
             cHeatMap = Lib.matrix(balance=args.clr_weight_name, sparse=True).fetch(key)
             # Customize Sparse Matrix ...
             chromLen = H.shape[0]
-            num = args.maxapart // resolution + args.maxww + 1
+            num = min(chromLen, args.maxapart // resolution + args.maxww + 1)
             Diags = [H.diagonal(i) for i in np.arange(num)]
             M = sparse.diags(Diags, np.arange(num), format='csr')
             x = np.arange(args.ww, num)
@@ -126,7 +126,7 @@ def run():
                 diag = cHeatMap.diagonal(i)
                 mask = np.isnan(diag)
                 notnan = diag[np.logical_not(mask)]
-                IR[i] = notnan.mean()
+                IR[i] = float(notnan.mean()) if notnan.size > 0 else 0.0
                 diag[mask] = 0
                 cDiags.append(diag)
             cM = sparse.diags(cDiags, x, format='csr')
@@ -138,7 +138,7 @@ def run():
             biases = np.zeros_like(tmp)
             biases[mask] = 1/tmp[mask]
 
-            key = key.lstrip('chr')
+            key = key[3:] if key.startswith('chr') else key
 
             pixel_table = bhfdr(M, cM, biases, biases, IR, chromLen, Diags, cDiags, num, key, pw=pw, ww=ww,
                                 sig=siglevel, maxww=maxww, maxapart=maxapart, res=resolution)
@@ -154,7 +154,7 @@ def run():
         
         Params = []
         for key in Lib.chromnames:
-            chromlabel = key.lstrip('chr')
+            chromlabel = key[3:] if key.startswith('chr') else key
             if ((not args.chroms) or (chromlabel.isdigit() and '#' in args.chroms) or (chromlabel in args.chroms)):
                 Params.append((Lib, key, args.pw, args.ww, args.siglevel, args.maxww, args.maxapart, res))
 
@@ -170,7 +170,7 @@ def run():
             for pixel in pixel_table:
                 lineFormat = '{0}\t{1}\t{2}\t{3}\t{4}\t{5}\t{6}\t{7:.3g}\t{8}\t{9}\t{10:.3g}\t{11:.3g}\t{12:.3g}\n'
                 tmp = pixel_table[pixel]
-                c = 'chr'+key.lstrip('chr')
+                c = 'chr' + (key[3:] if key.startswith('chr') else key)
                 content = (c, pixel[0], pixel[0]+res, c, pixel[1], pixel[1]+res, '.', tmp[3], '.', '.') + tmp[4:]
                 line = lineFormat.format(*content)
                 OF.write(line)

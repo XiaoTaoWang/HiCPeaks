@@ -5,17 +5,47 @@ Created on Wed Jun 27 16:48:22 2018
 @author: XiaoTao Wang
 """
 from __future__ import division
-import os, sys, tempfile, logging, h5py
+import os, sys, inspect, tempfile, logging, h5py
 import numpy as np
 import pandas as pd
 from scipy import sparse
 from cooler.util import binnify, parse_cooler_uri
-from cooler.reduce import CoolerMerger
 from cooler.api import Cooler
-from cooler import ice, create_cooler
+from cooler import create_cooler
+try:
+    from cooler import balance as ice
+except ImportError:
+    from cooler import ice
+try:
+    from cooler import merge_coolers
+except ImportError:
+    merge_coolers = None
+try:
+    from cooler.reduce import CoolerMerger
+except ImportError:
+    CoolerMerger = None
 from multiprocess import Pool
 
 log = logging.getLogger(__name__)
+
+
+def _strip_prefix(s, prefix):
+    if prefix and s.startswith(prefix):
+        return s[len(prefix):]
+    return s
+
+
+def _strip_suffix(s, suffix):
+    if suffix and s.endswith(suffix):
+        return s[:-len(suffix)]
+    return s
+
+
+def _filter_create_cooler_kwargs(kwargs):
+    sig_params = inspect.signature(create_cooler).parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in sig_params}
 
 def fetchChromSizes(assembly, chroms):
 
@@ -26,7 +56,7 @@ def fetchChromSizes(assembly, chroms):
     inStream = pread.stdout
     for line in inStream:
         parse = line.decode().rstrip().split()
-        c, s = parse[0].lstrip('chr'), parse[1]
+        c, s = _strip_prefix(parse[0], 'chr'), parse[1]
         check = ((not chroms) or (c.isdigit() and ('#' in chroms)) or (c in chroms))
         if check:
             chromsizes[c] = int(s)
@@ -41,7 +71,7 @@ def readChromSizes(chromsizes_file, chroms):
     with open(chromsizes_file, 'r') as source:
         for line in source:
             parse = line.rstrip().split()
-            c, s = parse[0].lstrip('chr'), parse[1]
+            c, s = _strip_prefix(parse[0], 'chr'), parse[1]
             check = ((not chroms) or (c.isdigit() and ('#' in chroms)) or (c in chroms))
             if check:
                 chromsizes[c] = int(s)
@@ -112,19 +142,30 @@ def create_from_unordered(cool_uri, bins, chunks, columns=None, dtypes=None, mer
                 dir=temp_dir)
         
     uris = []
+    assembly = kwargs.get('assembly', None)
+    chunk_kwargs = _filter_create_cooler_kwargs(dict(
+        columns=columns, mode='a', assembly=assembly, boundscheck=False,
+        triucheck=False, dupcheck=False, ensure_sorted=False, ordered=True,
+        dtypes=dtypes,
+    ))
     for i, chunk in enumerate(chunks):
         uri = tf.name + '::' + str(i)
         uris.append(uri)
         log.info('Writing chunk {}: {}'.format(i, uri))
-        create_cooler(uri, bins, chunk, columns=columns, mode='a', boundscheck=False,
-                      triucheck=False, dupcheck=False, ensure_sorted=False, ordered=True,
-                      dtypes=dtypes)
+        create_cooler(uri, bins, chunk, **chunk_kwargs)
         
-    chunks = CoolerMerger([Cooler(uri) for uri in uris], mergebuf)
-
     log.info('Merging into {}'.format(cool_uri))
-    create_cooler(cool_uri, bins, chunks, columns=columns, dtypes=dtypes, ordered=True,
-                  **kwargs)
+    filtered_kwargs = _filter_create_cooler_kwargs(kwargs)
+    if merge_coolers is not None:
+        merge_kwargs = {
+            k: v for k, v in filtered_kwargs.items()
+            if k not in ('assembly', 'symmetric_upper', 'boundscheck', 'triucheck', 'dupcheck', 'ensure_sorted', 'ordered')
+        }
+        merge_coolers(cool_uri, uris, mergebuf, columns=columns, dtypes=dtypes, **merge_kwargs)
+    else:
+        merged_chunks = CoolerMerger([Cooler(uri) for uri in uris], mergebuf)
+        create_cooler(cool_uri, bins, merged_chunks, columns=columns, dtypes=dtypes, ordered=True,
+                      **filtered_kwargs)
 
 
 class Genome(object):
@@ -255,9 +296,11 @@ class Genome(object):
                 dtypes = {'count': np.float64}
             cooler_uri = '{}::{}'.format(self.outfil, res)
             if self.onlyIntra:
-                create_cooler(cooler_uri, bintable, pixels, assembly=assembly, mode=mode,
-                       boundscheck=False, triucheck=False, dupcheck=False, ensure_sorted=False,
-                       ordered=True, metadata={'onlyIntra':str(self.onlyIntra)}, dtypes=dtypes)
+                create_cooler(cooler_uri, bintable, pixels, **_filter_create_cooler_kwargs(dict(
+                    assembly=assembly, mode=mode, boundscheck=False, triucheck=False,
+                    dupcheck=False, ensure_sorted=False, ordered=True,
+                    metadata={'onlyIntra': str(self.onlyIntra)}, dtypes=dtypes,
+                )))
             else:
                 create_from_unordered(cooler_uri, bintable, pixels, assembly=assembly,
                                       mode=mode, metadata={'onlyIntra':str(self.onlyIntra)},
@@ -286,22 +329,25 @@ class Genome(object):
                     data = np.loadtxt(byres[(c1,c2)], dtype=self._intertype)
                 else:
                     # Make it compatible with TADLib and old version of runHiC
-                    if c1!=c2:
-                        data = byres[(c1,c2)][(c1,c2)]
+                    pair_key = '{}_{}'.format(c1, c2)
+                    if c1 != c2:
+                        data = byres[(c1,c2)][pair_key]
                     else:
                         if c1 in byres[(c1,c2)].files:
                             data = byres[(c1,c2)][c1]
                         else:
-                            data = byres[(c1,c2)][(c1,c2)]
+                            data = byres[(c1,c2)][pair_key]
 
                 x, y = data['bin1'], data['bin2']
+                if x.size == 0:
+                    continue
                 # Fast guarantee triu matrix
                 if ci > cj:
                     x, y = y, x
                     ci, cj = cj, ci
                 
-                xLen = x.max() + 1
-                yLen = y.max() + 1
+                xLen = int(x.max()) + 1
+                yLen = int(y.max()) + 1
                 if ci != cj:
                     tmp = sparse.csr_matrix((data['IF'], (x,y)), shape=(xLen, yLen))
                 else:
@@ -311,15 +357,15 @@ class Genome(object):
                     tmp[y,x] = tmp[x,y]
                     tmp = sparse.triu(tmp)
                 
-                x, y = tmp.nonzero()
+                tmp = tmp.tocoo()
+                tmp.eliminate_zeros()
+                x, y, vals = tmp.row, tmp.col, tmp.data
                 if ci > 0:
-                    x = x + bin_cumnums[ci-1]
+                    x = x + bin_cumnums.iloc[ci-1]
                 if cj > 0:
-                    y = y + bin_cumnums[cj-1]
-                
-                data = tmp.data
+                    y = y + bin_cumnums.iloc[cj-1]
 
-                current = pd.DataFrame({'bin1_id':x, 'bin2_id':y, 'count':data},
+                current = pd.DataFrame({'bin1_id':x, 'bin2_id':y, 'count':vals},
                                        columns=['bin1_id', 'bin2_id', 'count'])
 
                 yield current
@@ -336,7 +382,7 @@ class Genome(object):
         interFiles = []
         for i in oriFiles:
             _, interName = os.path.split(i) # Full filename including path prefix
-            tmp = interName.rstrip('.txt').split('_')
+            tmp = _strip_suffix(interName, '.txt').split('_')
             if len(tmp)!=2:
                 continue
             c1, c2 = tmp
@@ -395,7 +441,8 @@ def balance(cool_uri, nproc=1, chunksize=int(1e7), mad_max=5, min_nnz=10,
         else:
             map_ = map
         
-        if clr.info['metadata']['onlyIntra']=='True':
+        meta = clr.info.get('metadata') or {}
+        if str(meta.get('onlyIntra', 'False')) == 'True':
             onlyIntra = True
         else:
             onlyIntra = False
@@ -428,10 +475,12 @@ def balance(cool_uri, nproc=1, chunksize=int(1e7), mad_max=5, min_nnz=10,
         # add the bias column to the file
         h5opts = dict(compression='gzip', compression_opts=6)
         grp['bins'].create_dataset('weight', data=bias, **h5opts)
-        grp['bins']['weight'].attrs.update(stats)
+        grp['bins']['weight'].attrs.update({k: v for k, v in stats.items() if v is not None})
 
 def find_chrom_pre(chromlabels):
 
+    if not chromlabels:
+        return ''
     ini = chromlabels[0]
     if ini.startswith('chr'):
         return 'chr'
@@ -461,7 +510,7 @@ def _parse_peakfile(filpath, skip=1):
     pre = find_chrom_pre(keys)
     new = {}
     for chrom in D:
-        k = chrom.lstrip(pre)
+        k = _strip_prefix(chrom, pre)
         new[k] = D[chrom]
 
     return new

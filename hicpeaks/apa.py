@@ -29,19 +29,27 @@ def apa_submatrix(M, pos, w=5):
 
 def apa_analysis(apa, w=5, cw=3):
     
-    # remove outliers
-    mean_arr = np.r_[[np.mean(arr) for arr in apa]]
+    apa = np.asarray(apa, dtype=np.float64)
+    if apa.size == 0:
+        raise ValueError('apa_analysis received an empty submatrix collection')
+    # remove outliers (only when submatrices are not already mean-normalized)
+    mean_arr = np.mean(apa, axis=(1, 2))
     p99 = np.percentile(mean_arr, 99)
     p1 = np.percentile(mean_arr, 1)
-    mask = (mean_arr < p99) & (mean_arr > p1)
-    avg = apa[mask].mean(axis=0)
+    if not np.isclose(p1, p99, rtol=1e-9, atol=1e-12):
+        mask = (mean_arr < p99) & (mean_arr > p1)
+        avg = apa[mask].mean(axis=0) if np.any(mask) else apa.mean(axis=0)
+    else:
+        avg = apa.mean(axis=0)
     lowerpart = avg[-cw:,:cw]
     upperpart = avg[:cw,-cw:]
     maxi = upperpart.mean() * 5
     ## APA score
-    score = avg[w,w] / lowerpart.mean()
+    low_mean = lowerpart.mean()
+    low_std = lowerpart.std()
+    score = avg[w,w] / low_mean if low_mean != 0 else np.nan
     ## z-score
-    z = (avg[w,w] - lowerpart.mean()) / lowerpart.std()
-    p = 1 - ndtr(z)
+    z = (avg[w,w] - low_mean) / low_std if low_std != 0 else np.nan
+    p = 1 - ndtr(z) if np.isfinite(z) else np.nan
     
     return avg, score, z, p, maxi

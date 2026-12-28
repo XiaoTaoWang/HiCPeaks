@@ -24,10 +24,13 @@ def pw_ww_pairs(pw, ww, maxww):
 
 def lambdachunk(E):
 
-    if E.size==0:
+    if E.size == 0:
         return []
-    
-    numbin = int(np.ceil(np.log(E.max()) / np.log(2) * 3 + 1))
+    emax = E.max()
+    if emax <= 0:
+        return []
+
+    numbin = max(1, int(np.ceil(np.log(emax) / np.log(2) * 3 + 1)))
     Pool = []
     for i in range(1, numbin + 1):
         if i == 1:
@@ -35,9 +38,9 @@ def lambdachunk(E):
         else:
             lv = np.power(2, ((i - 2)/3.))
             rv = np.power(2, ((i - 1)/3.))
-        idx = np.where((E > lv) & (E < rv))[0]
+        idx = np.where((E > lv) & (E <= rv))[0]
         Pool.append((lv, rv, idx))
-    
+
     return Pool
 
 
@@ -119,6 +122,8 @@ def hiccups(M, cM, B1, B2, IR, chromLen, Diags, cDiags, num, chrom, pw=[2], ww=[
         iniNum[pi] = vxi.size
     
     totalNum = vxi.size
+    if totalNum == 0:
+        return {}
     
     logger.info('Chrom:{0}, Two local neighborhoods, two expected matrices ...'.format(chrom))
     bS = {}; bE = {}
@@ -128,6 +133,8 @@ def hiccups(M, cM, B1, B2, IR, chromLen, Diags, cDiags, num, chrom, pw=[2], ww=[
     Reads = sparse.csr_matrix((chromLen, chromLen))
     limitCompute = False
     last_pi = last_wi = 0
+    reads_max_w = 0
+    min_pw = min(pw)
     frozen_w = maxww
     for pi, wi in p_w:
         if wi > frozen_w:
@@ -135,77 +142,85 @@ def hiccups(M, cM, B1, B2, IR, chromLen, Diags, cDiags, num, chrom, pw=[2], ww=[
         ps = 2 * pi + 1
         ws = 2 * wi + 1
         logger.info('Chrom:{0},    Peak width:{1}, Donut width:{2}'.format(chrom, pi, wi))
-        P1 = set([(i,j) for i in range(wi-pi, ps+wi-pi) for j in range(wi-pi, ps+wi-pi)]) # Center Peak Region
-        P_1 = set([(i,j) for i in range(wi+1, ws) for j in range(wi)])
-        P_2 = set([(i,j) for i in range(wi+1, ps+wi-pi) for j in range(wi-pi, wi)])
-        P2 = P_1 - P_2 # Lower-left Region
 
         ss = range(ws)
         Pool_Diags = {}
         Pool_EDiags = {}
         Pool_cDiags = {}
         for i in ss:
+            di = i - wi
             for j in ss:
-                bgloc = max(abs(i-wi), abs(j-wi)) # mark the radial location on background matrix
-                if limitCompute:
-                    if ((bgloc<=last_wi) and (bgloc>max(pi,last_pi))) or (bgloc<=min(pi,last_pi)):
-                        continue
+                dj = j - wi
+                bgloc = max(abs(di), abs(dj)) # mark the radial location on background matrix
+                in_old_K = limitCompute and (di != 0) and (dj != 0) and (last_pi < bgloc <= last_wi)
+                in_new_K = (di != 0) and (dj != 0) and (pi < bgloc <= wi)
+                in_old_Y = limitCompute and (di > 0) and (dj < 0) and (last_pi < bgloc <= last_wi)
+                in_new_Y = (di > 0) and (dj < 0) and (pi < bgloc <= wi)
+                in_new_reads = (di > 0) and (dj < 0) and (bgloc > min_pw) and (bgloc > reads_max_w)
+                if (in_new_K == in_old_K) and (in_new_Y == in_old_Y) and (not in_new_reads):
+                    continue
                 Pool_Diags[(i,j)] = []
                 Pool_EDiags[(i,j)] = []
                 Pool_cDiags[(i,j)] = []
 
-                for oi in range(num):
-                    if oi + i - j >= 0:
-                        starti = i
-                        endi = i + chromLen - (oi + i - j)
-                    else:
-                        starti = i - (oi + i - j)
-                        endi = starti + chromLen + (oi + i - j)
-                    Pool_Diags[(i,j)].append(extDiags[wi][oi][starti:endi])
-                for oi in range(x.size):
-                    if x[oi] + i - j >= 0:
-                        starti = i
-                        endi = i + chromLen - (x[oi] + i - j)
-                    else:
-                        starti = i - (x[oi] + i - j)
-                        endi = starti + chromLen + (x[oi] + i - j)
-                    Pool_EDiags[(i,j)].append(extEDiags[wi][oi][starti:endi])
-                    Pool_cDiags[(i,j)].append(extCDiags[wi][oi][starti:endi])
+                if in_new_reads:
+                    for oi in range(num):
+                        if oi + i - j >= 0:
+                            starti = i
+                            endi = i + chromLen - (oi + i - j)
+                        else:
+                            starti = i - (oi + i - j)
+                            endi = starti + chromLen + (oi + i - j)
+                        Pool_Diags[(i,j)].append(extDiags[wi][oi][starti:endi])
+                if (in_new_K != in_old_K) or (in_new_Y != in_old_Y):
+                    for oi in range(x.size):
+                        if x[oi] + i - j >= 0:
+                            starti = i
+                            endi = i + chromLen - (x[oi] + i - j)
+                        else:
+                            starti = i - (x[oi] + i - j)
+                            endi = starti + chromLen + (x[oi] + i - j)
+                        Pool_EDiags[(i,j)].append(extEDiags[wi][oi][starti:endi])
+                        Pool_cDiags[(i,j)].append(extCDiags[wi][oi][starti:endi])
 
         for key in Pool_Diags:
-            bgloc = max(abs(key[0]-wi), abs(key[1]-wi))
-            cDiags_matrix = sparse.diags(Pool_cDiags[key], x + (key[0] - key[1]), format = 'csr')
-            EDiags_matrix = sparse.diags(Pool_EDiags[key], x + (key[0] - key[1]), format = 'csr')
-            if (key[0] != wi) and (key[1] != wi) and (key not in P1) and (key not in P2):
-                if (not limitCompute) or (limitCompute and bgloc>last_wi) or (limitCompute and bgloc>pi and bgloc<=last_pi):
+            di = key[0] - wi
+            dj = key[1] - wi
+            bgloc = max(abs(di), abs(dj))
+            in_old_K = limitCompute and (di != 0) and (dj != 0) and (last_pi < bgloc <= last_wi)
+            in_new_K = (di != 0) and (dj != 0) and (pi < bgloc <= wi)
+            in_old_Y = limitCompute and (di > 0) and (dj < 0) and (last_pi < bgloc <= last_wi)
+            in_new_Y = (di > 0) and (dj < 0) and (pi < bgloc <= wi)
+            in_new_reads = (di > 0) and (dj < 0) and (bgloc > min_pw) and (bgloc > reads_max_w)
+            if (in_new_K != in_old_K) or (in_new_Y != in_old_Y):
+                cDiags_matrix = sparse.diags(Pool_cDiags[key], x + (key[0] - key[1]), format = 'csr')
+                EDiags_matrix = sparse.diags(Pool_EDiags[key], x + (key[0] - key[1]), format = 'csr')
+                if in_new_K and not in_old_K:
                     bS['K'] = bS['K'] + cDiags_matrix
                     bE['K'] = bE['K'] + EDiags_matrix
-                else:
+                elif in_old_K and not in_new_K:
                     bS['K'] = bS['K'] - cDiags_matrix
                     bE['K'] = bE['K'] - EDiags_matrix
-            if key in P2:
-                if (not limitCompute) or (limitCompute and bgloc>last_wi) or (limitCompute and bgloc>pi and bgloc<=last_pi):
-                    bS['K'] = bS['K'] + cDiags_matrix
-                    bE['K'] = bE['K'] + EDiags_matrix
+                if in_new_Y and not in_old_Y:
                     bS['Y'] = bS['Y'] + cDiags_matrix
                     bE['Y'] = bE['Y'] + EDiags_matrix
-                else:
-                    bS['K'] = bS['K'] - cDiags_matrix
-                    bE['K'] = bE['K'] - EDiags_matrix
+                elif in_old_Y and not in_new_Y:
                     bS['Y'] = bS['Y'] - cDiags_matrix
                     bE['Y'] = bE['Y'] - EDiags_matrix
-                if (not limitCompute) or (limitCompute and pi==min(pw) and bgloc>last_wi):
-                    Reads = Reads + sparse.diags(Pool_Diags[key], np.arange(num) + (key[0] - key[1]), format = 'csr')
-            
+            if in_new_reads:
+                Reads = Reads + sparse.diags(Pool_Diags[key], np.arange(num) + (key[0] - key[1]), format = 'csr')
+
         limitCompute = True
         last_pi, last_wi = pi, wi
+        if wi > reads_max_w:
+            reads_max_w = wi
                 
         Txi = vxi[RefIdx[pi]]
         Tyi = vyi[RefIdx[pi]]
         RNums = np.array(Reads[Txi, Tyi]).ravel()
         EIdx = RefIdx[pi][RNums >= min_local_reads]
         logger.info('Chrom:{0},    ({1},{2}) Valid Contact Number from This Loop: {3}'.format(chrom, pi, wi, EIdx.size))
-        Valid_Ratio = EIdx.size/float(iniNum[pi])
+        Valid_Ratio = (EIdx.size / float(iniNum[pi])) if iniNum[pi] > 0 else 0.0
         Exi = vxi[EIdx]
         Eyi = vyi[EIdx]
         for fl in flocals:
@@ -267,7 +282,7 @@ def hiccups(M, cM, B1, B2, IR, chromLen, Diags, cDiags, num, chrom, pw=[2], ww=[
                 if chunk[2].size > 0:
                     Poiss = poisson(chunk[1])
                     logger.debug('Chrom:{0},        ({1},{2}), Assign P values ...'.format(chrom, pi, wi))
-                    chunkP = 1 - Poiss.cdf(Ovalues[fl][chunk[2]])
+                    chunkP = Poiss.sf(Ovalues[fl][chunk[2]])
                     pvalue[chunk[2]] = chunkP
                     logger.debug('Chrom:{0},        ({1},{2}), Multiple testing ...'.format(chrom, pi, wi))
                     cResults = multipletests(chunkP, alpha = sig, method = 'fdr_bh')
@@ -431,6 +446,8 @@ def bhfdr(M, cM, B1, B2, IR, chromLen, Diags, cDiags, num, chrom, pw = 2, ww = 5
     RefMask = np.ones(xi.size, dtype = bool)
     
     iniNum = totalNum = xi.size
+    if totalNum == 0:
+        return {}
     
     logger.info('Chrom:{0}, Calculate the expected matrix ...'.format(chrom))
     bS = sparse.csr_matrix((chromLen, chromLen))
@@ -489,7 +506,7 @@ def bhfdr(M, cM, B1, B2, IR, chromLen, Diags, cDiags, num, chrom, pw = 2, ww = 5
         RNums = np.array(Reads[Txi, Tyi]).ravel()
         EIdx = RefIdx[RNums >= 16]
         logger.info('Chrom:{0},    Valid Contact Number from This Loop: {1}'.format(chrom, EIdx.size))
-        Valid_Ratio = EIdx.size/float(iniNum)
+        Valid_Ratio = (EIdx.size / float(iniNum)) if iniNum > 0 else 0.0
         Exi = xi[EIdx]
         Eyi = yi[EIdx]
         bSV[EIdx] = np.array(bS[Exi, Eyi]).ravel()
@@ -533,11 +550,13 @@ def bhfdr(M, cM, B1, B2, IR, chromLen, Diags, cDiags, num, chrom, pw = 2, ww = 5
     Evalues = Evalues[Mask]
     xi = xi[Mask]
     yi = yi[Mask]
+    if Evalues.size == 0:
+        return {}
     Poisses = poisson(Evalues)
     logger.info('Chrom:{0}, Number of Poisson Models: {1}'.format(chrom, Evalues.size))
     logger.info('Chrom:{0}, Assign a p-value for each Observed Contact Frequency ...'.format(chrom))
     Ovalues = np.array(M[xi, yi]).ravel()
-    pvalues = 1 - Poisses.cdf(Ovalues)
+    pvalues = Poisses.sf(Ovalues)
     Fold = Ovalues / Evalues
     
     # Multiple Tests
@@ -596,9 +615,11 @@ def find_anchors(pos, min_count=3, min_dis=20000, wlen=200000, res=10000):
     from scipy.signal import find_peaks, peak_widths
 
     min_dis = max(min_dis//res, 1)
-    wlen = min(wlen//res, 10)
+    wlen = max(min(wlen//res, 10), 2)
 
     count = Counter(pos)
+    if not count:
+        return []
     refidx = range(min(count)-1, max(count)+2) # extend 1 bin
     signal = np.r_[[count[i] for i in refidx]]
     summits = find_peaks(signal, height=min_count, distance=min_dis)[0]
@@ -612,26 +633,27 @@ def find_anchors(pos, min_count=3, min_dis=20000, wlen=200000, res=10000):
         li, ri = int(np.round(tmp[0][0])), int(np.round(tmp[1][0]))
         lb = refidx[li]
         rb = refidx[ri]
-        if not len(peaks):
-            peaks.add((refidx[i], lb, rb))
-            for b in range(lb, rb+1):
-                records[b] = (refidx[i], lb, rb)
+        overlapping = []
+        seen_overlap = set()
+        for b in range(lb, rb + 1):
+            if b in records and records[b] not in seen_overlap:
+                seen_overlap.add(records[b])
+                overlapping.append(records[b])
+        if not overlapping:
+            merged = (refidx[i], lb, rb)
         else:
-            for b in range(lb, rb+1):
-                if b in records:
-                    # merge anchors
-                    m_lb = min(lb, records[b][1])
-                    m_rb = max(rb, records[b][2])
-                    summit = records[b][0] # always the highest summit
-                    peaks.remove(records[b])
-                    break
-            else: # loop terminates normally
-                m_lb, m_rb, summit = lb, rb, refidx[i]
-            peaks.add((summit, m_lb, m_rb))
-            for b in range(m_lb, m_rb+1):
-                records[b] = (summit, m_lb, m_rb)
+            m_lb = min([lb] + [anc[1] for anc in overlapping])
+            m_rb = max([rb] + [anc[2] for anc in overlapping])
+            # keep the summit with the highest marginal peak count
+            summit = max(overlapping, key=lambda anc: (count[anc[0]], anc[0]))[0]
+            for anc in overlapping:
+                peaks.remove(anc)
+            merged = (summit, m_lb, m_rb)
+        peaks.add(merged)
+        for b in range(merged[1], merged[2] + 1):
+            records[b] = merged
     
-    return peaks
+    return sorted(peaks)
 
 def _cluster_core(sort_list, r, visited, final_list):
 
