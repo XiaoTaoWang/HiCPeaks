@@ -493,7 +493,7 @@ def combine_annotations(byres, good_res=10000, mindis=100000, max_res=10000):
     peak_list : list
         Final peak list.
     """
-    from scipy.spatial import distance_matrix
+    from scipy.spatial import cKDTree
 
     thre1 = 2 * max_res
     thre2 = 5 * max_res
@@ -515,29 +515,27 @@ def combine_annotations(byres, good_res=10000, mindis=100000, max_res=10000):
         for j in range(i+1,len(reslist)):
             tmp2 = byres[reslist[j]]
             for c in tmp1:
-                if c in tmp2:
-                    ref = [(t[0],t[2]) for t in tmp2[c]]
+                if c in tmp2 and len(tmp2[c]) > 0:
+                    ref = np.asarray([(t[0], t[2]) for t in tmp2[c]], dtype=np.float64)
+                    tree = cKDTree(ref)
                 else:
-                    ref = []
+                    tree = None
+                radius = thre1 if (reslist[i] < thre1 and reslist[j] < thre1) else thre2
                 for p in tmp1[c]:
                     key = (c,) + p[:2] + (c,) + p[2:]
                     if key in record:
                         continue
-                    if not len(ref):
-                        if (reslist[i]<=max_res) and ((reslist[i]>=good_res) or (p[2]-p[0] <= mindis)):
+                    if tree is None:
+                        if (reslist[i] <= max_res) and ((reslist[i] >= good_res) or (p[2] - p[0] <= mindis)):
                             peak_list.add(key)
                         continue
-                    dis = distance_matrix([(p[0],p[2])], ref).ravel()
-                    if reslist[i]<thre1 and reslist[j]<thre1:
-                        mask = dis <= thre1
-                    else:
-                        mask = dis <= thre2
-                    if mask.sum() > 0:
+                    hits = tree.query_ball_point((p[0], p[2]), r=radius)
+                    if hits:
                         peak_list.add(key)
-                        for idx in np.where(mask)[0]:
-                            record.add((c,)+tmp2[c][idx][:2]+(c,)+tmp2[c][idx][2:])
+                        for idx in hits:
+                            record.add((c,) + tmp2[c][idx][:2] + (c,) + tmp2[c][idx][2:])
                     else:
-                        if (reslist[i]<=max_res) and ((reslist[i]>=good_res) or (p[2]-p[0] <= mindis)):
+                        if (reslist[i] <= max_res) and ((reslist[i] >= good_res) or (p[2] - p[0] <= mindis)):
                             peak_list.add(key)
     
     for c in byres[reslist[-1]]:

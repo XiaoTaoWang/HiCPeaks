@@ -139,35 +139,44 @@ def run():
         def worker(tuple_arg):
             Lib, key, pw, ww, maxww, siglevel, sumq, dfold, sfold, maxapart, resolution, use_raw, mmp, only_anchor, min_reads = tuple_arg
             #logger.info('Chromosome %s ...', key.lstrip('chr'))
-            H = Lib.matrix(balance=False, sparse=True).fetch(key)
-            cHeatMap = Lib.matrix(balance=args.clr_weight_name, sparse=True).fetch(key)
-            # Customize Sparse Matrix ...
-            chromLen = H.shape[0]
-            num = args.maxapart // resolution + args.maxww + 1
-            Diags = [H.diagonal(i) for i in np.arange(num)]
-            M = sparse.diags(Diags, np.arange(num), format='csr')
-            x = np.arange(min(ww), num)
-            IR = {}
-            cDiags = []
-            for i in x:
-                diag = cHeatMap.diagonal(i)
-                mask = np.isnan(diag)
-                notnan = diag[np.logical_not(mask)]
-                IR[i] = notnan.mean()
-                diag[mask] = 0
-                cDiags.append(diag)
-            cM = sparse.diags(cDiags, x, format='csr')
-
-            del H, cHeatMap
-
+            H = Lib.matrix(balance=False, sparse=True).fetch(key).tocoo()
             tmp = Lib.bins().fetch(key)[args.clr_weight_name].values
-            mask = np.logical_not((tmp==0) | np.isnan(tmp))
+            chromLen = H.shape[0]
+            num = min(chromLen, args.maxapart // resolution + args.maxww + 1)
+            min_w = min(ww)
+
+            # Single-pass O(nnz) diagonal filtering + balanced expected IR[d]
+            d_all = H.col - H.row
+            in_band = (d_all >= 0) & (d_all < num)
+            hr = H.row[in_band]
+            hc = H.col[in_band]
+            hd = H.data[in_band]
+            M = sparse.csr_matrix((hd, (hr, hc)), shape=(chromLen, chromLen))
+
+            in_c = d_all[in_band] >= min_w
+            cr = hr[in_c]
+            cc = hc[in_c]
+            cd = hd[in_c] * tmp[cr] * tmp[cc]
+            dc = cc - cr
+            is_nan = np.isnan(cd)
+            nan_counts = np.bincount(dc[is_nan], minlength=num)
+            valid_sums = np.bincount(dc[~is_nan], weights=cd[~is_nan], minlength=num)
+            IR = {}
+            for i in range(min_w, num):
+                denom = (chromLen - i) - int(nan_counts[i])
+                IR[i] = float(valid_sums[i] / denom) if denom > 0 else 0.0
+            cd_clean = np.where(is_nan, 0.0, cd)
+            cM = sparse.csr_matrix((cd_clean, (cr, cc)), shape=(chromLen, chromLen))
+
+            del H
+
+            mask = np.logical_not((tmp == 0) | np.isnan(tmp))
             biases = np.zeros_like(tmp)
-            biases[mask] = 1/tmp[mask]
+            biases[mask] = 1 / tmp[mask]
 
             key = key.lstrip('chr')
 
-            pixel_table = hiccups(M, cM, biases, biases, IR, chromLen, Diags, cDiags, num, key,
+            pixel_table = hiccups(M, cM, biases, biases, IR, chromLen, None, None, num, key,
                                   pw=pw, ww=ww, sig=siglevel, sumq=sumq, maxww=maxww, maxapart=maxapart,
                                   double_fold=dfold, single_fold=sfold, res=resolution, use_raw=use_raw,
                                   min_marginal_peaks=mmp, onlyanchor=only_anchor, min_local_reads=min_reads)
